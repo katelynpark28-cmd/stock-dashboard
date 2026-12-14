@@ -1007,3 +1007,19 @@ body {
 .at-pattern-icon { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 64px; height: 64px; }
 .at-pattern-info strong { color: #e2e8f0; font-size: 0.85rem; display: block; margin-bottom: 4px; }
 .at-pattern-info p { color: #9ca3af; font-size: 0.78rem; line-height: 1.5; margin: 0; }
+
+/* Performance & Lessons */
+.at-perf-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.at-perf-note { color: #6b7280; font-size: 0.85rem; margin-bottom: 14px; }
+.at-perf-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.at-perf-stat { display: flex; flex-direction: column; gap: 4px; border: 1px solid #2d3148; border-radius: 10px; padding: 12px 14px; }
+.at-perf-lessons { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 18px; border-top: 1px solid #2d3148; padding-top: 16px; }
+.at-perf-lessons ul { margin: 8px 0 16px; padding-left: 18px; color: #9ca3af; font-size: 0.86rem; line-height: 1.55; }
+.at-perf-lessons li { margin-bottom: 6px; }
+.at-perf-lessons strong { color: #e2e8f0; }
+@media (max-width: 900px) {
+  .at-perf-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .at-perf-stat { padding: 10px; }
+  .at-perf-stat .at-card-value { font-size: 1.2rem; }
+  .at-perf-lessons { grid-template-columns: 1fr; }
+}

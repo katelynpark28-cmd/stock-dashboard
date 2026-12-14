@@ -7,6 +7,8 @@ import Groq from 'groq-sdk';
 import 'dotenv/config';
 import { getAccountSummary, getPositions, getRecentOrders } from './alpaca.js';
 import { trader } from './trader.js';
+import { requireAdmin, verifyLogin, rateLimit } from './guard.js';
+import { getPerformance } from './performance.js';
 import { GROWTH_UNIVERSE, STABLE_UNIVERSE, fetchRecentVolatility, computeAtrLevels } from './volatility.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +33,7 @@ function cached(key, ttlMs, fn) {
 }
 
 const app = express();
+app.set('trust proxy', 1); // Render sits behind a proxy; needed for per-visitor limits
 app.use(cors());
 app.use(express.json());
 
@@ -205,7 +208,9 @@ app.get('/api/history/:symbol', async (req, res) => {
 // AI analysis via Groq
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-app.post('/api/analyze', async (req, res) => {
+const aiLimit = rateLimit(30, 10 * 60 * 1000);
+
+app.post('/api/analyze', aiLimit, async (req, res) => {
   try {
     const { profile, income, balance, cashflow, ratios } = req.body;
 
@@ -318,7 +323,7 @@ async function fetchFmpQuote(symbol) {
   return data[0];
 }
 
-app.get('/api/screener', async (req, res) => {
+app.get('/api/screener', aiLimit, async (req, res) => {
   try {
     const { mode = 'stable' } = req.query;
     const universe = mode === 'growth' ? GROWTH_UNIVERSE : STABLE_UNIVERSE;
@@ -438,7 +443,7 @@ app.get('/api/market-overview', async (req, res) => {
 });
 
 // Chatbot
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', aiLimit, async (req, res) => {
   try {
     const { messages, stock } = req.body;
     const system = stock
@@ -563,16 +568,22 @@ app.post('/api/trader/atr-levels', async (req, res) => {
 });
 
 // Admin key verification
-app.post('/api/auth/verify', (req, res) => {
-  const { key } = req.body;
-  const valid = key && process.env.ADMIN_KEY && key === process.env.ADMIN_KEY;
-  res.json({ admin: !!valid });
+app.post('/api/auth/verify', verifyLogin);
+
+app.get('/api/performance', async (req, res) => {
+  try { res.json(await getPerformance(trader.getState().run)); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // --- Alpaca paper trading + auto-trader bot ---------------------------------
 app.get('/api/alpaca/account', async (req, res) => {
   try {
     const account = await getAccountSummary();
+    const { run } = trader.getState();
+    if (run?.startEquity) {
+      account.totalPL = account.equity - run.startEquity;
+      account.totalPLPct = (account.totalPL / run.startEquity) * 100;
+    }
     // Alpaca sometimes reports last_equity as 0 (no prior trading-day close
     // recorded yet for this account), which left Today's P&L either showing
     // the entire account balance as "today's gain" or, after the earlier
@@ -607,22 +618,22 @@ app.get('/api/trader', (req, res) => {
   res.json(trader.getState());
 });
 
-app.post('/api/trader/config', async (req, res) => {
+app.post('/api/trader/config', requireAdmin, async (req, res) => {
   try { res.json(await trader.setConfig(req.body || {})); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.post('/api/trader/run', async (req, res) => {
+app.post('/api/trader/run', requireAdmin, async (req, res) => {
   try { res.json(await trader.runNow()); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/trader/manual-buy', async (req, res) => {
+app.post('/api/trader/manual-buy', requireAdmin, async (req, res) => {
   try { res.json(await trader.manualBuy(req.body?.symbol, req.body?.dollars)); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-app.post('/api/trader/pin-watchlist', async (req, res) => {
+app.post('/api/trader/pin-watchlist', requireAdmin, async (req, res) => {
   try { res.json(await trader.pinWatchlist(req.body?.watchlist || [], req.body?.pinnedUntil || null)); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });

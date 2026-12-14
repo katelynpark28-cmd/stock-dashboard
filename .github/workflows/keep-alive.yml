@@ -2,10 +2,9 @@ name: Keep bot alive and running
 
 # Render's free tier spins down the server after ~15 minutes of no
 # incoming web traffic, which kills the bot's in-process setInterval
-# scheduler along with it. This workflow pings the deployed site's
-# trader run endpoint on a schedule, which both keeps the instance
-# awake and directly triggers a bot cycle — more reliable than hoping
-# the internal timer survives repeated cold starts. It costs nothing:
+# scheduler along with it. This workflow reads the bot's status on a
+# schedule, which wakes the instance; on waking, the server starts a
+# bot cycle itself. It needs no admin key. It costs nothing:
 # GitHub Actions gives generous free scheduled-workflow minutes.
 on:
   schedule:
@@ -16,10 +15,9 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger a trader run cycle
+      - name: Wake the server
         run: |
-          curl -sf -X POST https://stock-dashboard-mzo0.onrender.com/api/trader/run \
-            -H "Content-Type: application/json" \
-            --max-time 60 \
+          curl -sf https://stock-dashboard-mzo0.onrender.com/api/trader \
+            --max-time 90 \
             -o /dev/null \
             || echo "Ping failed (server may have been cold-starting) — not fatal, next scheduled run will retry."

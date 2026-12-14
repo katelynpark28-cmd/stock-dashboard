@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import CandlestickChart from './CandlestickChart';
 import RollingNumber from './RollingNumber';
+import Performance from './Performance';
+import firstRun from '../data/run1.json';
 import {
   fetchAccount, fetchPositions, fetchTrader,
   saveTraderConfig, runTraderNow, fetchAtrLevels, fetchCandles, fetchPrices,
@@ -85,6 +87,7 @@ export default function AutoTrader() {
   const [loginKey, setLoginKey] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const adminKeyRef = useRef('');
   const [account, setAccount] = useState(null);
   const [positions, setPositions] = useState([]);
   const [trader, setTrader] = useState(null);
@@ -96,6 +99,7 @@ export default function AutoTrader() {
   const [candlePeriod, setCandlePeriod] = useState('1D');
   const [linePeriod, setLinePeriod] = useState('1M');
   const [showPatterns, setShowPatterns] = useState(false);
+  const [journalView, setJournalView] = useState('current');
 
   // Auto-scroll state
   const [autoScroll, setAutoScroll] = useState(true);
@@ -130,11 +134,12 @@ export default function AutoTrader() {
       });
       const d = await r.json();
       if (d.admin) {
+        adminKeyRef.current = loginKey.trim(); // kept in memory only, gone on reload
         setIsAdmin(true);
         setShowLogin(false);
         setLoginKey('');
       } else {
-        setLoginError('Invalid key');
+        setLoginError(d.error || 'Invalid key');
       }
     } catch {
       setLoginError('Connection error');
@@ -185,6 +190,7 @@ export default function AutoTrader() {
       ...trader.config.watchlist,
       ...positions.map(p => p.symbol),
       ...trader.log.map(d => d.symbol),
+      ...(journalView === 'first' ? firstRun.journal.map(d => d.symbol) : []),
     ])].filter(Boolean);
     if (!symbols.length) return;
     fetchPrices(symbols).then(data => {
@@ -194,7 +200,7 @@ export default function AutoTrader() {
         return next;
       });
     }).catch(() => {});
-  }, [trader?.config.watchlist.join(','), positions.map(p => p.symbol).join(','), trader?.log.length]);
+  }, [trader?.config.watchlist.join(','), positions.map(p => p.symbol).join(','), trader?.log.length, journalView]);
 
   // Flash account cards when values change
   useEffect(() => {
@@ -247,7 +253,7 @@ export default function AutoTrader() {
   async function pushConfig(patch) {
     setSaving(true);
     try {
-      const t = await saveTraderConfig(patch);
+      const t = await saveTraderConfig(patch, adminKeyRef.current);
       setTrader(t);
       setForm({ ...t.config, watchlistText: t.config.watchlist.join(', ') });
       setError('');
@@ -286,7 +292,7 @@ export default function AutoTrader() {
         }
       }
       try {
-        const t = await saveTraderConfig({ tickerOverrides: cleaned });
+        const t = await saveTraderConfig({ tickerOverrides: cleaned }, adminKeyRef.current);
         setTrader(t);
       } catch (e) {
         setError(e.message);
@@ -325,7 +331,7 @@ export default function AutoTrader() {
   async function runNow() {
     setRunning(true);
     try {
-      const t = await runTraderNow();
+      const t = await runTraderNow(adminKeyRef.current);
       setTrader(t);
       await refresh();
     } catch (e) {
@@ -340,7 +346,7 @@ export default function AutoTrader() {
   const DEFAULTS = {
     intervalMinutes: 15,
     perTradeDollars: 2000,
-    maxPositionDollars: 60000,
+    maxPositionDollars: 10000,
     maxTradesPerDay: 10,
     stopLossPct: -3,
     takeProfitPct: 5,
@@ -415,7 +421,9 @@ export default function AutoTrader() {
 
   const enabled = trader.config.enabled;
 
-  const journal = trader.executedTrades || [];
+  // After a switch to a new account, the first account's trades stay viewable.
+  const showFirst = !!trader.run && journalView === 'first';
+  const journal = showFirst ? firstRun.journal : trader.executedTrades || [];
 
   // Duplicate tape items for seamless scrolling
   const tapeItems = tickerPrices.length > 0 ? [...tickerPrices, ...tickerPrices] : [];
@@ -499,6 +507,8 @@ export default function AutoTrader() {
           </span>
         </div>
       </div>
+
+      <Performance run={trader.run} />
 
       {/* Charts — candlestick + line side by side */}
       <div className="at-panel" onClick={() => autoScroll && setAutoScroll(false)}>
@@ -664,7 +674,7 @@ export default function AutoTrader() {
           </label>
           <label className="at-field">
             <span>Max $ per position</span>
-            <input type="number" min="1" value={form.maxPositionDollars} disabled={!isAdmin}
+            <input type="number" min="1" max="10000" value={form.maxPositionDollars} disabled={!isAdmin}
               onChange={e => setForm({ ...form, maxPositionDollars: e.target.value })} />
           </label>
           <label className="at-field">
@@ -755,6 +765,12 @@ export default function AutoTrader() {
       {/* Trade journal */}
       <div className="at-panel">
         <h2 className="at-panel-title">Trade Journal ({journal.length})</h2>
+        {trader.run && (
+          <div className="at-perf-tabs">
+            <button className={`at-interval-btn ${!showFirst ? 'active' : ''}`} onClick={() => setJournalView('current')}>Current account</button>
+            <button className={`at-interval-btn ${showFirst ? 'active' : ''}`} onClick={() => setJournalView('first')}>First account</button>
+          </div>
+        )}
         {journal.length === 0 ? (
           <p className="at-empty">No executed trades yet.</p>
         ) : (

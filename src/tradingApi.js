@@ -7,10 +7,10 @@ async function get(path) {
   return res.json();
 }
 
-async function post(path, body) {
+async function post(path, body, adminKey) {
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(adminKey && { 'x-admin-key': adminKey }) },
     body: JSON.stringify(body ?? {}),
   });
   if (!res.ok) {
@@ -24,8 +24,9 @@ export const fetchAccount   = () => get('/api/alpaca/account');
 export const fetchPositions = () => get('/api/alpaca/positions');
 export const fetchOrders    = () => get('/api/alpaca/orders');
 export const fetchTrader    = () => get('/api/trader');
-export const saveTraderConfig = (patch) => post('/api/trader/config', patch);
-export const runTraderNow   = () => post('/api/trader/run', {});
+export const saveTraderConfig = (patch, adminKey) => post('/api/trader/config', patch, adminKey);
+export const runTraderNow   = (adminKey) => post('/api/trader/run', {}, adminKey);
+export const fetchPerformance = () => get('/api/performance');
 export const fetchCandles   = (symbol, interval = '1d', range) => get(`/api/trader/candles/${symbol}?interval=${interval}${range ? `&range=${range}` : ''}`);
 export const fetchAtrLevels = (symbols) => post('/api/trader/atr-levels', { symbols });
 export const fetchPrices    = (symbols) => post('/api/trader/prices', { symbols });

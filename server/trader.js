@@ -35,8 +35,8 @@ async function redisGetState() {
   return data.result ? JSON.parse(data.result) : null;
 }
 
-async function redisSetState(value) {
-  const res = await fetch(`${REDIS_URL}/set/${REDIS_KEY}`, {
+async function redisSetState(value, key = REDIS_KEY) {
+  const res = await fetch(`${REDIS_URL}/set/${key}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'text/plain' },
     body: JSON.stringify(value),
@@ -103,7 +103,7 @@ const DEFAULT_CONFIG = {
   watchlist: ['AAPL', 'NVDA', 'TSLA'],
   intervalMinutes: 15,
   perTradeDollars: 6000,   // dollars per buy order
-  maxPositionDollars: 60000, // max total exposure per symbol
+  maxPositionDollars: 10000, // max total exposure per symbol
   maxTradesPerDay: 10,     // hard cap on orders placed per day
   minConfidence: 0.5,      // symmetric buy/sell threshold for the weighted score (|score| must clear this either direction)
   stopLossPct: -3,         // auto-sell if position drops this % (negative number)
@@ -120,9 +120,12 @@ let state = {
   equityHistory: [],       // [{ time, equity }] for the performance curve
   lastRun: null,
   lastRunNote: null,
+  accountId: null,          // Alpaca account this state belongs to
+  run: null,                // { startedAt, startEquity } once the bot has moved to a new account
   running: false,
   watchlistDate: null,     // last date the watchlist was auto-rotated
   lastBuyTime: {},         // { SYMBOL: ISO timestamp of last executed buy } — enforces BUY_COOLDOWN_MS
+  lastSellTime: {},        // { SYMBOL: ISO timestamp of last sell } — enforces REBUY_COOLDOWN_MS
   entryExitRules: {},      // { SYMBOL: { entryPrice, lockedAt } } — set when a position opens, cleared when it closes
   watchlistHistory: [],    // [{ date, watchlist }] — one snapshot per day the watchlist actually rotated, newest first
   watchlistPinnedUntil: null, // date string — while set, auto-rotation is skipped entirely (for manual test watchlists)
@@ -133,6 +136,20 @@ let state = {
 // every single cycle, letting one position balloon to dominate the portfolio
 // (seen in practice: 10 buys of one symbol in ~3.5 hours, ~44% of equity).
 const BUY_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 4 hours
+
+// Wait after selling before buying the same symbol back. The bot used to
+// re-enter a stock right after a stop-loss, taking the same loss repeatedly.
+const REBUY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+// Hard ceiling on money in any one stock. It applies whatever the saved setting
+// says: the setting once allowed $100,000, the entire account, in one name.
+const POSITION_CEILING = 10000;
+
+function capPosition(config) {
+  config.maxPositionDollars = Math.min(+config.maxPositionDollars || POSITION_CEILING, POSITION_CEILING);
+}
+
+const within = (iso, ms) => !!iso && Date.now() - new Date(iso).getTime() < ms;
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -226,6 +243,7 @@ async function loadState() {
       : JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
     if (!raw) return;
     state.config = { ...DEFAULT_CONFIG, ...(raw.config || {}) };
+    capPosition(state.config);
     state.log = raw.log || [];
     // Backfill from the old shared log on first load after this change, so
     // trades already executed before the split aren't lost.
@@ -234,16 +252,23 @@ async function loadState() {
     state.equityHistory = raw.equityHistory || [];
     state.watchlistDate = raw.watchlistDate || null;
     state.lastBuyTime = raw.lastBuyTime || {};
+    state.lastSellTime = raw.lastSellTime || {};
     state.entryExitRules = raw.entryExitRules || {};
     state.watchlistHistory = raw.watchlistHistory || [];
     state.watchlistPinnedUntil = raw.watchlistPinnedUntil || null;
+    state.accountId = raw.accountId || null;
+    state.run = raw.run || null;
   } catch (e) {
     console.error('Failed to load trader state (first run is normal):', e.message);
   }
 }
 
+function snapshotState() {
+  return { config: state.config, log: state.log.slice(0, 200), executedTrades: state.executedTrades.slice(0, 200), trades: state.trades, equityHistory: state.equityHistory.slice(-300), watchlistDate: state.watchlistDate, lastBuyTime: state.lastBuyTime, lastSellTime: state.lastSellTime, entryExitRules: state.entryExitRules, watchlistHistory: state.watchlistHistory.slice(0, 60), watchlistPinnedUntil: state.watchlistPinnedUntil, accountId: state.accountId, run: state.run };
+}
+
 async function saveState() {
-  const payload = { config: state.config, log: state.log.slice(0, 200), executedTrades: state.executedTrades.slice(0, 200), trades: state.trades, equityHistory: state.equityHistory.slice(-300), watchlistDate: state.watchlistDate, lastBuyTime: state.lastBuyTime, entryExitRules: state.entryExitRules, watchlistHistory: state.watchlistHistory.slice(0, 60), watchlistPinnedUntil: state.watchlistPinnedUntil };
+  const payload = snapshotState();
   try {
     if (REDIS_URL && REDIS_TOKEN) {
       await redisSetState(payload);
@@ -253,6 +278,32 @@ async function saveState() {
   } catch (e) {
     console.error('Failed to save trader state:', e.message);
   }
+}
+
+// If the Alpaca keys now point at a different account, start clean: history,
+// cooldowns, exit rules and watchlist all describe the old account's trades.
+// Money and risk settings are kept. The old state is backed up first, and if
+// that backup fails nothing is cleared.
+async function syncAccount() {
+  const account = await alpaca.getAccount();
+  const id = account.account_number;
+  if (!id || state.accountId === id) return;
+  if (state.accountId) {
+    const backupName = `before-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    if (REDIS_URL && REDIS_TOKEN) await redisSetState(snapshotState(), `${REDIS_KEY}:${backupName}`);
+    else fs.writeFileSync(path.join(__dirname, `trader-state.${backupName}.json`), JSON.stringify(snapshotState()));
+    Object.assign(state, {
+      log: [], executedTrades: [], equityHistory: [], watchlistHistory: [],
+      trades: { date: today(), count: 0 },
+      lastBuyTime: {}, lastSellTime: {}, entryExitRules: {},
+      watchlistDate: null, watchlistPinnedUntil: null,
+      run: { startedAt: new Date().toISOString(), startEquity: +account.equity },
+    });
+    state.config = { ...state.config, watchlist: [...DEFAULT_CONFIG.watchlist], tickerOverrides: {} };
+    console.log('Alpaca account changed: started a new run');
+  }
+  state.accountId = id;
+  await saveState();
 }
 
 async function addLog(entry) {
@@ -451,6 +502,9 @@ async function maybeTrade(snap, decision, positionsBySymbol, account) {
       const mins = Math.ceil((BUY_COOLDOWN_MS - (Date.now() - new Date(lastBuy).getTime())) / 60000);
       return { executed: false, note: `buy cooldown active (~${mins}m left)` };
     }
+    if (within(state.lastSellTime[snap.symbol], REBUY_COOLDOWN_MS)) {
+      return { executed: false, note: 'sold recently, waiting 24h before rebuying' };
+    }
     const currentExposure = position ? position.marketValue : 0;
     const room = config.maxPositionDollars - currentExposure;
     if (room <= 1) return { executed: false, note: 'at max position size for symbol' };
@@ -473,7 +527,7 @@ async function maybeTrade(snap, decision, positionsBySymbol, account) {
     if (!position || position.qty <= 0) {
       state.entryExitRules[snap.symbol] = { entryPrice: snap.price, lockedAt: new Date().toISOString() };
     }
-    return { executed: true, note: `bought ~$${size.toFixed(0)}` };
+    return { executed: true, note: `bought ~$${size.toFixed(0)}`, spent: size };
   }
 
   if (decision.action === 'sell') {
@@ -488,6 +542,7 @@ async function maybeTrade(snap, decision, positionsBySymbol, account) {
       time_in_force: 'day',
     });
     state.trades.count++;
+    state.lastSellTime[snap.symbol] = new Date().toISOString();
     delete state.entryExitRules[snap.symbol]; // position fully closes — every sell here is the whole position
     return { executed: true, note: `sold ${position.qty} shares`, pl: position.unrealizedPL, plPct: position.unrealizedPLPct };
   }
@@ -512,10 +567,11 @@ async function getFillPrice(symbol) {
 // floor. Deliberately does NOT buy a symbol the model currently reads as
 // bearish just to hit the number — if nothing scores above 0, the floor can
 // go unmet rather than fight the model's own signal.
-async function topUpToFloor(positions, positionsBySymbol, account, scores) {
+async function topUpToFloor(positions, positionsBySymbol, account, scores, spentThisCycle = 0) {
   const floor = state.config.minStockValue;
   if (!floor) return;
-  const totalStockValue = positions.reduce((sum, p) => sum + p.marketValue, 0);
+  // Include what was already bought this cycle; the positions list predates it.
+  const totalStockValue = positions.reduce((sum, p) => sum + p.marketValue, spentThisCycle);
   let deficit = floor - totalStockValue;
   if (deficit <= 0) return;
 
@@ -523,10 +579,13 @@ async function topUpToFloor(positions, positionsBySymbol, account, scores) {
     .filter(([, score]) => score > 0)
     .sort((a, b) => b[1] - a[1]);
 
-  let cashRemaining = account.cash * 0.95;
+  let cashRemaining = account.cash * 0.95 - spentThisCycle;
   for (const [symbol, score] of candidates) {
     if (deficit <= 0 || cashRemaining < 1) break;
     if (state.trades.count >= state.config.maxTradesPerDay) break;
+    // The floor rule follows the same waiting periods as normal buys.
+    if (within(state.lastBuyTime[symbol], BUY_COOLDOWN_MS)) continue;
+    if (within(state.lastSellTime[symbol], REBUY_COOLDOWN_MS)) continue;
     const position = positionsBySymbol[symbol];
     const currentExposure = position ? position.marketValue : 0;
     const room = state.config.maxPositionDollars - currentExposure;
@@ -557,6 +616,7 @@ async function runOnce(manual = false) {
   if (state.running) return;
   state.running = true;
   try {
+    await syncAccount(); // before anything that reads old positions or history
     await rotateWatchlistIfNeeded();
     // Reset daily counter on date rollover
     if (state.trades.date !== today()) state.trades = { date: today(), count: 0 };
@@ -597,6 +657,7 @@ async function runOnce(manual = false) {
     }
 
     // --- Exit strategy: check all positions for stop loss / take profit --------
+    const exited = new Set();
     if (clock.is_open) {
       for (const pos of positions) {
         if (state.trades.count >= state.config.maxTradesPerDay) break;
@@ -620,6 +681,9 @@ async function runOnce(manual = false) {
           try {
             await alpaca.createOrder({ symbol: pos.symbol, qty: pos.qty, side: 'sell', type: 'market', time_in_force: 'day' });
             state.trades.count++;
+            state.lastSellTime[pos.symbol] = new Date().toISOString();
+            exited.add(pos.symbol);
+            delete positionsBySymbol[pos.symbol];
             delete state.entryExitRules[pos.symbol];
             await addLog({ symbol: pos.symbol, action: 'sell', confidence: 1, reason: exitReason, engine: 'Exit', price: pos.current, rsi14: null, executed: true, note: `sold ${pos.qty} shares`, pl: pos.unrealizedPL, plPct: pos.unrealizedPLPct });
           } catch (e) {
@@ -630,6 +694,7 @@ async function runOnce(manual = false) {
     }
 
     const scores = {};
+    let spentThisCycle = 0;
     for (const symbol of state.config.watchlist) {
       try {
         const snap = await buildSnapshot(symbol);
@@ -638,6 +703,7 @@ async function runOnce(manual = false) {
         let result = { executed: false, note: 'analysis only' };
         if (clock.is_open) {
           result = await maybeTrade(snap, decision, positionsBySymbol, account);
+          spentThisCycle += result.spent || 0;
         } else {
           result = { executed: false, note: 'market closed — not trading' };
         }
@@ -660,7 +726,7 @@ async function runOnce(manual = false) {
     }
 
     if (clock.is_open) {
-      await topUpToFloor(positions, positionsBySymbol, account, scores);
+      await topUpToFloor(positions.filter(p => !exited.has(p.symbol)), positionsBySymbol, account, scores, spentThisCycle);
     }
 
     state.lastRun = new Date().toISOString();
@@ -695,6 +761,7 @@ export const trader = {
       console.log('Trader state persistence: LOCAL FILE ONLY — UPSTASH_REDIS_REST_URL/TOKEN not set, state will reset on every restart/redeploy');
     }
     await loadState();
+    await syncAccount().catch(e => console.error('Account check failed:', e.message));
     await rotateWatchlistIfNeeded();
     scheduleLoop();
   },
@@ -724,6 +791,8 @@ export const trader = {
       trades: state.trades,
       lastRun: state.lastRun,
       lastRunNote: state.lastRunNote,
+      run: state.run,
+      accountTracked: !!state.accountId, // true once a change of keys will be noticed
       engines: ENGINES.map(e => ({ name: e.name, available: e.available() })),
       equityHistory: state.equityHistory,
       watchlistHistory: state.watchlistHistory,
@@ -731,6 +800,7 @@ export const trader = {
   },
   async setConfig(patch) {
     state.config = { ...state.config, ...patch };
+    capPosition(state.config);
     // Only sanitize the watchlist when this call is actually the one setting
     // it. Previously this ran unconditionally on every save, so an unrelated
     // edit (e.g. the per-ticker exit-rule auto-save, which only sends
