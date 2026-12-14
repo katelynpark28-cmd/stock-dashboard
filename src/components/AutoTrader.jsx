@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import CandlestickChart from './CandlestickChart';
 import RollingNumber from './RollingNumber';
-import Performance from './Performance';
 import firstRun from '../data/run1.json';
 import {
   fetchAccount, fetchPositions, fetchTrader,
@@ -507,8 +506,6 @@ export default function AutoTrader() {
           </span>
         </div>
       </div>
-
-      <Performance run={trader.run} />
 
       {/* Charts — candlestick + line side by side */}
       <div className="at-panel" onClick={() => autoScroll && setAutoScroll(false)}>
